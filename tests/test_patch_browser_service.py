@@ -57,6 +57,21 @@ ALREADY_GOOD = UPSTREAM.replace(
     '"http://127.0.0.1:8000/sdk"',
     "f\"http://127.0.0.1:{os.getenv('SDK_PORT') or '8000'}/sdk\"")
 
+# v6.2's real shape (browser_service.py:29): the literal moved inside an
+# os.getenv default arg, wired to a new SDK_PAGE_URL env var upstream added as
+# its own escape hatch. The existing bare-literal PATTERN still matches this —
+# confirmed against the real checkout, not just this fixture — but pin it here
+# so a future upstream reformat that breaks it fails a test, not a live rover.
+UPSTREAM_V62 = '''import os
+
+SDK_PAGE_URL = os.getenv("SDK_PAGE_URL", "http://127.0.0.1:8000/sdk")
+
+
+class BrowserService:
+    async def start(self):
+        await self.page.goto(SDK_PAGE_URL, wait_until="domcontentloaded")
+'''
+
 
 def run_patch(tmp_path, source):
     f = tmp_path / "browser_service.py"
@@ -110,6 +125,16 @@ def test_the_patched_file_defaults_when_sdk_port_is_unset(tmp_path):
 def test_the_patched_file_defaults_when_sdk_port_is_set_but_empty(tmp_path):
     """`SDK_PORT=` is the ordinary shape of a .env placeholder line."""
     _, f = run_patch(tmp_path, UPSTREAM)
+    assert url_from(f, "") == "http://127.0.0.1:8000/sdk"
+
+
+# ---------------- v6.2's SDK_PAGE_URL shape ----------------
+
+def test_it_patches_the_v62_sdk_page_url_default(tmp_path):
+    p, f = run_patch(tmp_path, UPSTREAM_V62)
+    assert p.returncode == 0, p.stderr
+    assert url_from(f, "8001") == "http://127.0.0.1:8001/sdk"
+    assert url_from(f, None) == "http://127.0.0.1:8000/sdk"
     assert url_from(f, "") == "http://127.0.0.1:8000/sdk"
 
 
