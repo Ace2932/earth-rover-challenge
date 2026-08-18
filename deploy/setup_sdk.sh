@@ -1,19 +1,28 @@
 #!/usr/bin/env bash
-# Set up a RUNNABLE earth-rovers-sdk checkout (issue #84).
+# Set up a RUNNABLE earth-rovers-sdk checkout (issue #84; upgraded to upstream
+# v6.2 which replaced pyppeteer with playwright).
 #
-# Upstream does not run as cloned. Three fixes are needed, all of them found the
-# hard way during live bring-up on 2026-07-30, and all of them previously living
-# only in an untracked working copy on one laptop:
+# Upstream does not run as cloned. Fixes needed, found the hard way during live
+# bring-up and previously living only in an untracked working copy on one laptop:
 #
 #   1. Python version. requirements.txt pins aiohttp==3.9.3 and numpy==1.26.4,
 #      which have no wheels for 3.13+ and die compiling. 3.12 is the newest that
 #      works.
-#   2. google-genai>=1.0.0 pulls a websockets version that conflicts with
-#      pyppeteer. It is only used by the optional TTS path in tts_service.py.
-#   3. browser_service.py hardcodes http://127.0.0.1:8000/sdk. Setting SDK_PORT
-#      moves the API but NOT the page it drives, so every request 200s and no
-#      telemetry ever arrives. This is the worst of the three because it looks
-#      like a bot problem, not a setup problem.
+#   2. google-genai>=1.0.0 pulls a websockets version that used to conflict with
+#      pyppeteer (v6.2 dropped pyppeteer for playwright, but the filter stays:
+#      it is still only used by the optional TTS path in tts_service.py, no
+#      reason to install it for a codepath we don't use).
+#   3. playwright needs its own browser binary downloaded once
+#      (`playwright install chromium`) — pip installing the package does not
+#      fetch it.
+#   4. browser_service.py builds its page URL as
+#      os.getenv("SDK_PAGE_URL", "http://127.0.0.1:8000/sdk"). Setting SDK_PORT
+#      alone moves the API but NOT the page it drives, so every request 200s and
+#      no telemetry ever arrives — this is the worst of the fixes because it
+#      looks like a bot problem, not a setup problem. Upstream now offers
+#      SDK_PAGE_URL as an escape hatch, but that would make SDK_PORT and
+#      SDK_PAGE_URL two variables that can disagree; the patch keeps SDK_PORT
+#      the single source of truth instead, same as before v6.2.
 #
 # Idempotent: safe to re-run. Every fix is VERIFIED after it is applied, because a
 # patch that silently no-ops against a changed upstream is something you would
@@ -72,19 +81,35 @@ if [ ! -x .venv/bin/python ]; then
   "$PY" -m venv .venv
 fi
 .venv/bin/pip install --quiet --upgrade pip
-say "installing requirements (this pulls Chrome-driving pyppeteer; give it a minute)"
+say "installing requirements (this pulls Chrome-driving playwright; give it a minute)"
 .venv/bin/pip install --quiet -r "$REQ_FILTERED"
-# verify: the two pins that motivated the version choice actually imported
+# verify: the pins that motivated the version choice actually imported
 .venv/bin/python - <<'EOF' || exit 1
 import sys
 try:
-    import aiohttp, numpy, pyppeteer          # noqa: F401
+    import aiohttp, numpy, playwright          # noqa: F401
 except Exception as e:                        # pragma: no cover - setup-time only
     sys.exit(f"[setup-sdk] ERROR: verify failed, imports broken after install: {e}")
-print("[setup-sdk] verify: aiohttp, numpy and pyppeteer all import")
+print("[setup-sdk] verify: aiohttp, numpy and playwright all import")
 EOF
 
-# ------------------------------------------------- fix 3: hardcoded SDK port
+# ------------------------------------------------------ fix 3: playwright browser
+# pip installing playwright does not fetch a browser; the package is useless
+# without this. Idempotent - playwright skips an already-installed chromium.
+say "installing playwright's chromium (idempotent, skips if already present)"
+.venv/bin/playwright install chromium
+# verify: the browser binary playwright will actually launch exists on disk
+.venv/bin/python - <<'EOF' || exit 1
+import sys
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    path = p.chromium.executable_path
+    if not __import__("os").path.exists(path):
+        sys.exit(f"[setup-sdk] ERROR: playwright chromium missing at {path}")
+    print(f"[setup-sdk] verify: playwright chromium present at {path}")
+EOF
+
+# ------------------------------------------------- fix 4: hardcoded SDK port
 # Upstream drives its own page at a literal 127.0.0.1:8000, so SDK_PORT moves the
 # API and leaves the page behind. Rewrite it to honour SDK_PORT, defaulting to the
 # same 8000 so behaviour is unchanged when SDK_PORT is unset.
@@ -114,7 +139,10 @@ Next:
        BOT_SLUG=...
        SDK_PORT=8001            # only if something else owns 8000
        # MISSION_SLUG=...       # LEAVE UNSET for a bot you own; see README
-       CHROME_EXECUTABLE_PATH=...   # macOS: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+       # CHROME_EXECUTABLE_PATH=...   # optional: playwright installs and uses its
+       #   own chromium above. Only set this to point at a real Google Chrome
+       #   (macOS: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome)
+       #   if a stream needs H.264/AAC codecs playwright's chromium lacks.
   2. run it:
        cd $TARGET && .venv/bin/hypercorn main:app --bind 127.0.0.1:\${SDK_PORT:-8000}
   3. point the follower at it:
